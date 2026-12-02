@@ -1,5 +1,5 @@
 /**
- * Parallel Tavern (全格式并发多生成 & 跨角色卡后台运行) - v1.1.0
+ * Parallel Tavern (全格式并发多生成 & 跨角色卡后台运行) - v1.1.1
  *
  * 关键兼容性设计（针对动态覆盖 window.fetch 的防截断类预设脚本）：
  * - 部分预设脚本会在预设激活时重新覆写 `window.fetch` 改写请求体并实时解包响应流；
@@ -44,7 +44,12 @@ const runtime = {
   internalFetchDepth: 0,
   switching: false,
   fetchHooked: false,
+  baseFetch: null,
   innerFetch: null,
+  innerChain: [],
+  innerSyncDepth: 0,
+  innerInFlightCount: 0,
+  activeGenerateInFlight: 0,
 };
 
 function getCtx() {
@@ -563,7 +568,7 @@ async function saveDetachedJobSnapshot(job) {
           force: true,
         }),
       });
-      const res = await runtime.innerFetch('/api/chats/group/save', req);
+      const res = await callInnerFetch(window, '/api/chats/group/save', req);
       if (!res.ok) throw new Error(`Group save HTTP ${res.status}`);
     } else {
       if (!job.avatar || !job.fileName) return;
@@ -579,7 +584,7 @@ async function saveDetachedJobSnapshot(job) {
           force: true,
         }),
       });
-      const res = await runtime.innerFetch('/api/chats/save', req);
+      const res = await callInnerFetch(window, '/api/chats/save', req);
       if (!res.ok) throw new Error(`Chat save HTTP ${res.status}`);
       const charObj = ctx?.characters?.find((c) => c.avatar === job.avatar);
       if (charObj) charObj.date_last_chat = Date.now();
@@ -616,13 +621,19 @@ async function runSecondaryBranch(job, branch, delayMs = 0) {
   }
 
   try {
-    const response = await runtime.innerFetch.call(window, job.endpointUrl, {
-      method: 'POST',
-      headers,
-      cache: 'no-cache',
-      body: JSON.stringify(bodyClone),
-      signal: branch.abortController.signal,
-    });
+    runtime.activeGenerateInFlight++;
+    let response;
+    try {
+      response = await callInnerFetch(window, job.endpointUrl, {
+        method: 'POST',
+        headers,
+        cache: 'no-cache',
+        body: JSON.stringify(bodyClone),
+        signal: branch.abortController.signal,
+      });
+    } finally {
+      runtime.activeGenerateInFlight = Math.max(0, runtime.activeGenerateInFlight - 1);
+    }
 
     if (!response.ok) {
       const errTxt = await response.text().catch(() => '');
@@ -708,20 +719,60 @@ function onJobBranchSettled(job) {
 /**
  * 持久最外层 `window.fetch` 拦截器（使用 getter/setter 守护，防止被 `241241` 预设脚本晚加载覆盖失效！）
  */
+function callInnerFetch(thisArg, input, init) {
+  const target = runtime.innerFetch || runtime.baseFetch;
+  runtime.innerSyncDepth++;
+  runtime.innerInFlightCount++;
+  let result;
+  try {
+    result = target.call(thisArg ?? window, input, init);
+  } catch (err) {
+    runtime.innerSyncDepth--;
+    runtime.innerInFlightCount--;
+    throw err;
+  }
+  runtime.innerSyncDepth--;
+  if (result && typeof result.finally === 'function') {
+    return result.finally(() => {
+      runtime.innerInFlightCount = Math.max(0, runtime.innerInFlightCount - 1);
+    });
+  }
+  runtime.innerInFlightCount = Math.max(0, runtime.innerInFlightCount - 1);
+  return result;
+}
+
 function installPersistentOuterFetchHook() {
   if (runtime.fetchHooked) return;
   runtime.fetchHooked = true;
 
-  runtime.innerFetch = window.fetch.bind(window);
+  const nativeFetch = window.fetch.bind(window);
+  runtime.baseFetch = nativeFetch;
+  runtime.innerFetch = nativeFetch;
+  runtime.innerChain = [nativeFetch];
 
   const outerWrapper = async function ptOuterFetch(input, init) {
+    // 同步重入防护：防止下层脚本（先缓存 window.fetch 再覆写 window.fetch）回调进 outerWrapper 造成无限递归爆栈
+    if (runtime.innerSyncDepth > 0) {
+      return runtime.baseFetch.call(this ?? window, input, init);
+    }
+
     const settings = getSettings();
     const urlStr = typeof input === 'string'
       ? input
       : (input instanceof URL ? input.href : (input && typeof input.url === 'string' ? input.url : ''));
 
     if (!settings.enabled || !isTargetGenerateUrl(urlStr)) {
-      return runtime.innerFetch.call(this ?? window, input, init);
+      // 异步重入防护：若下层脚本在 await 后才调用其缓存的 origFetch（指向 outerWrapper）
+      if (runtime.innerInFlightCount > 0 && runtime.innerFetch !== runtime.baseFetch) {
+        return runtime.baseFetch.call(this ?? window, input, init);
+      }
+      return callInnerFetch(this ?? window, input, init);
+    }
+
+    // 异步重入防护（生成接口）：如果下层防截断脚本在 await 改写请求体后，
+    // 再把请求传回其缓存的 origFetch（也就是 outerWrapper），直接发往 baseFetch
+    if (runtime.activeGenerateInFlight > 0) {
+      return runtime.baseFetch.call(this ?? window, input, init);
     }
 
     // 读取原始请求体（支持 string 或 Request）
@@ -732,24 +783,24 @@ function installPersistentOuterFetchHook() {
       try { rawBodyStr = await input.clone().text(); } catch { /* ignore */ }
     }
     if (!rawBodyStr) {
-      return runtime.innerFetch.call(this ?? window, input, init);
+      return callInnerFetch(this ?? window, input, init);
     }
 
     let bodyObj;
     try {
       bodyObj = JSON.parse(rawBodyStr);
     } catch {
-      return runtime.innerFetch.call(this ?? window, input, init);
+      return callInnerFetch(this ?? window, input, init);
     }
 
     const reqType = bodyObj?.type || 'normal';
     if (['quiet', 'impersonate'].includes(reqType) || bodyObj?.json_schema) {
-      return runtime.innerFetch.call(this ?? window, input, init);
+      return callInnerFetch(this ?? window, input, init);
     }
 
     const ctx = getCtx();
     if (!ctx?.chat) {
-      return runtime.innerFetch.call(this ?? window, input, init);
+      return callInnerFetch(this ?? window, input, init);
     }
 
     const isGroup = Boolean(ctx.groupId);
@@ -852,8 +903,9 @@ function installPersistentOuterFetchHook() {
 
     // 主请求交给 innerFetch，拿到标准响应流
     let realResponse;
+    runtime.activeGenerateInFlight++;
     try {
-      realResponse = await runtime.innerFetch.call(this ?? window, input, {
+      realResponse = await callInnerFetch(this ?? window, input, {
         ...(init || {}),
         body: rawBodyStr,
         signal: primaryAbort.signal,
@@ -863,6 +915,8 @@ function installPersistentOuterFetchHook() {
       primaryBranch.errorMsg = err?.message || String(err);
       onJobBranchSettled(job);
       throw err;
+    } finally {
+      runtime.activeGenerateInFlight = Math.max(0, runtime.activeGenerateInFlight - 1);
     }
 
     if (!realResponse.ok) {
@@ -970,7 +1024,20 @@ function installPersistentOuterFetchHook() {
         return outerWrapper;
       },
       set(newFn) {
-        if (typeof newFn === 'function' && !newFn[PT_WRAPPER_FLAG]) {
+        if (typeof newFn !== 'function') return;
+        if (newFn[PT_WRAPPER_FLAG]) {
+          // 外部脚本卸载并执行 `window.fetch = savedOrigFetch` 还原时，退回上一层拦截器
+          if (runtime.innerChain.length > 1) {
+            runtime.innerChain.pop();
+            runtime.innerFetch = runtime.innerChain[runtime.innerChain.length - 1];
+          } else {
+            runtime.innerFetch = runtime.baseFetch;
+          }
+          return;
+        }
+        // 防止同一函数重复压栈
+        if (runtime.innerFetch !== newFn) {
+          runtime.innerChain.push(newFn);
           runtime.innerFetch = newFn;
           console.info(`[${EXT_ID}] 已自动兼容链接下层 fetch 拦截器`);
         }
@@ -1388,7 +1455,7 @@ function init() {
     }
   }, true);
 
-  console.info(`[${EXT_ID}] v1.1.0 initialized`);
+  console.info(`[${EXT_ID}] v1.1.1 initialized`);
 }
 
 if (document.readyState === 'loading') {
