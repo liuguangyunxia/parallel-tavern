@@ -1,0 +1,156 @@
+/* Parallel Tavern - 零输入框常驻按钮 · 极简样式 */
+
+/* 左下角 ☰ 菜单项 */
+#option_pt_parallel {
+  cursor: pointer;
+}
+
+/* 右上角轻量运行浮窗（仅在后台切卡或并发请求运行中出现，平时完全隐形） */
+#pt-dock {
+  position: fixed;
+  top: calc(var(--topBarBlockSize, 42px) + 8px);
+  right: 10px;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(290px, 82vw);
+  pointer-events: none;
+}
+
+.pt-task-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: calc(var(--mainFontSize, 14px) * 0.8);
+  line-height: 1.35;
+  color: var(--SmartThemeBodyColor, #eee);
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #1e1e1e) 92%, black 8%);
+  border: 1px solid color-mix(in srgb, var(--SmartThemeQuoteColor, #9d89ff) 45%, transparent);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+  animation: pt-slide-in 0.16s ease-out;
+}
+
+.pt-task-card.is-done {
+  border-color: rgba(76, 175, 80, 0.65);
+}
+
+.pt-task-card.is-error {
+  border-color: rgba(229, 115, 115, 0.7);
+}
+
+@keyframes pt-slide-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.pt-task-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.pt-spinner {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--SmartThemeQuoteColor, #9d89ff);
+  flex-shrink: 0;
+  animation: pt-pulse 1.15s ease-in-out infinite;
+}
+
+.pt-task-card.is-done .pt-spinner {
+  animation: none;
+  background: #4caf50;
+}
+
+.pt-task-card.is-error .pt-spinner {
+  animation: none;
+  background: #e57373;
+}
+
+@keyframes pt-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+.pt-task-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pt-task-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pt-task-sub {
+  font-size: calc(var(--mainFontSize, 14px) * 0.72);
+  opacity: 0.78;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pt-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pt-btn {
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: calc(var(--mainFontSize, 14px) * 0.74);
+  background: color-mix(in srgb, var(--SmartThemeBodyColor, #ccc) 14%, transparent);
+  color: var(--SmartThemeBodyColor, #eee);
+  user-select: none;
+}
+
+.pt-btn:hover {
+  background: color-mix(in srgb, var(--SmartThemeQuoteColor, #9d89ff) 40%, transparent);
+}
+
+.pt-btn.is-danger:hover {
+  background: rgba(211, 47, 47, 0.65);
+  color: #fff;
+}
+
+/* 扩展设置面板 */
+.pt-settings-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.pt-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pt-settings-row input[type="number"] {
+  width: 68px !important;
+  text-align: center;
+}
+
+.pt-settings-hint {
+  font-size: calc(var(--mainFontSize, 14px) * 0.78);
+  opacity: 0.75;
+  line-height: 1.4;
+}
