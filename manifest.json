@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "liuguangyunxia",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "homePage": "https://github.com/liuguangyunxia/parallel-tavern",
-  "description": "全渠道并发生成多条候选回复，并支持在生成期间自由切换角色卡转入后台运行。"
+  "description": "并发生成多条候选回复，支持生成期间切换角色卡与后台保存。"
 }

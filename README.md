@@ -24,9 +24,9 @@ https://github.com/liuguangyunxia/parallel-tavern
 原版酒馆仅对部分支持 `n` 参数的 OpenAI 接口开放单次多回复，Google AI Studio (`makersuite`)、Vertex AI、Claude、OpenRouter 等渠道均被限制为单条生成，且多候选模式下无法保留非主槽位的思考过程。
 
 - 在最外层请求入口克隆生成载荷，并行发起多路独立请求（支持配置错峰间隔毫秒数，降低网关限流概率）。
-- 兼容防截断传输类预设脚本（通过持久属性守护 `window.fetch`，确保每路并发请求独立经过下层请求改写与流式解包管道）。
-- 每条并发回复独立解析并保留完整的推理块（Reasoning / `<thinking>`）与正则处理结果，完成后自动推入当前楼层的 `swipes` 列表。
-- 若固定了 `seed`，副请求会自动递增偏移种子值，避免产出重复文本。
+- 兼容防截断传输类预设脚本（通过持久属性守护 `window.fetch` 与请求级 `Symbol` 标记，确保每路并发请求在异步改写期间互不串扰、各自独立经过打包与流式解包管道）。
+- 主分支流式期间完成的并发副分支采用有序暂存队列保护，待主分支与原生流式处理器完成收尾后追加并对齐 `swipes` / `swipe_info` / `variables`，避免向右滑动翻阅时发生槽位覆盖。
+- 每条并发回复独立解析并保留完整的推理块（Reasoning / `<thinking>`）与正则处理结果。
 
 ### 2. 跨角色后台运行 (Detached Background Runner)
 原版酒馆在 `is_send_press` 期间禁止切换角色卡或历史记录，以防单实例流式处理器将回复写入错误的聊天窗口。

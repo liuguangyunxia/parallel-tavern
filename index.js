@@ -1,17 +1,4 @@
-/**
- * Parallel Tavern (全格式并发多生成 & 跨角色卡后台运行) - v1.1.1
- *
- * 关键兼容性设计（针对动态覆盖 window.fetch 的防截断类预设脚本）：
- * - 部分预设脚本会在预设激活时重新覆写 `window.fetch` 改写请求体并实时解包响应流；
- * - 本扩展通过 `Object.defineProperty` 持久守护 `window.fetch` 最外层入口，将后挂载的请求脚本自动串联至下层 `innerFetch`：
- *   1. 在请求被改写前捕获纯净 `generate_data`；
- *   2. 克隆出 (N - 1) 份独立请求依次送入 `innerFetch`，使每条并发分支都拥有独立的请求包装与流式解包实例；
- *   3. 兼容 Google AI Studio (`makersuite`)、Vertex AI、Claude、OpenRouter、OpenAI 及各类反代。
- *
- * 界面精简设计：
- * - 彻底移除输入框旁边的常驻胶囊按钮，输入框保持 100% 原生清爽；
- * - 并发倍数切换收纳进左下角原有的 `☰` 弹出菜单（`#options`）与顶部「扩展 -> Parallel Tavern」面板中。
- */
+/** Parallel Tavern v1.2.0 — deferred candidate commits and request-local fetch routing. */
 
 import * as stScript from '/script.js';
 import { getStreamingReply, oai_settings } from '/scripts/openai.js';
@@ -22,6 +9,7 @@ import { compressRequest } from '/scripts/request-compression.js';
 const EXT_ID = 'parallel-tavern';
 const SETTINGS_KEY = 'parallel_tavern';
 const PT_WRAPPER_FLAG = Symbol.for('__PARALLEL_TAVERN_FETCH__');
+const PT_BYPASS_OUTER = Symbol.for('__PARALLEL_TAVERN_BYPASS_OUTER__');
 
 const GENERATE_ENDPOINTS = [
   '/api/backends/chat-completions/generate',
@@ -33,7 +21,7 @@ const GENERATE_ENDPOINTS = [
 const defaultSettings = {
   enabled: true,
   parallelCount: 2,          // 默认 2x（可在左下角 ☰ 菜单或扩展面板随时改 1~6）
-  staggerMs: 250,            // 并发副请求错峰间隔毫秒（防止同一毫秒撞击网关触发限流）
+  staggerMs: 350,            // 并发副请求错峰间隔毫秒（降低反代瞬时并发锁死概率）
   allowSwitchWhileGen: true, // 允许在生成期间切换角色卡并转入后台运行
   notifyOnBgFinish: true,    // 后台角色生成落盘后弹出通知
 };
@@ -41,15 +29,13 @@ const defaultSettings = {
 const runtime = {
   fgJob: null,
   jobs: new Map(),
-  internalFetchDepth: 0,
   switching: false,
   fetchHooked: false,
   baseFetch: null,
   innerFetch: null,
   innerChain: [],
   innerSyncDepth: 0,
-  innerInFlightCount: 0,
-  activeGenerateInFlight: 0,
+  innerInFlightUrls: new Map(),
 };
 
 function getCtx() {
@@ -203,19 +189,25 @@ async function consumeSseReadable(readable, onEventData) {
   }
 }
 
+/**
+ * 将单个 SSE 事件应用到分支，返回本次是否有「真实有效字符进展」（用于喂狗，忽略假流式空 delta 心跳包！）
+ */
 function applyStreamEventToBranch(job, branch, rawData) {
   let parsed;
   try {
     parsed = JSON.parse(rawData);
   } catch {
-    return;
+    return false;
   }
-  if (!parsed || typeof parsed !== 'object') return;
+  if (!parsed || typeof parsed !== 'object') return false;
 
   if (parsed.error) {
     const errText = typeof parsed.error === 'string' ? parsed.error : (parsed.error.message || JSON.stringify(parsed.error));
     throw new Error(errText);
   }
+
+  const prevTextLen = branch.text.length;
+  const prevReasonLen = branch.reasoning.length;
 
   if (job.mainApi === 'openai') {
     const stateObj = {
@@ -242,6 +234,8 @@ function applyStreamEventToBranch(job, branch, rawData) {
       branch.text += chunk;
     }
   }
+
+  return branch.text.length > prevTextLen || branch.reasoning.length > prevReasonLen;
 }
 
 function applyNonStreamJsonToBranch(job, branch, json) {
@@ -265,14 +259,22 @@ function applyNonStreamJsonToBranch(job, branch, json) {
   if (sig) branch.signature = sig;
 }
 
+/**
+ * 修正时间戳类型：酒馆原生 `gen_started` / `gen_finished` 必须存 ISO 字符串（与 `JSON.stringify(new Date())` 一致），
+ * 且以该分支真正发出请求的时间 `branch.actualFetchStartedAt || branch.startedAt` 计算生成耗时，避免错峰排队时间污染计时器。
+ */
 async function buildSwipeRecord(job, branch, cleanText, cleanReasoning) {
   const ctx = getCtx();
-  const startedIso = new Date(branch.startedAt).toISOString();
-  const finishedIso = new Date(branch.finishedAt || Date.now()).toISOString();
-  const sendDate = new Date().toISOString();
-  const ttft = branch.firstTokenAt ? Math.max(0, branch.firstTokenAt - branch.startedAt) : null;
+  const realStartMs = branch.actualFetchStartedAt || branch.startedAt;
+  const realFinishMs = Math.max(realStartMs, branch.finishedAt || Date.now());
+  const startedIso = new Date(realStartMs).toISOString();
+  const finishedIso = new Date(realFinishMs).toISOString();
+  const sendDate = typeof ctx?.humanizedDateTime === 'function'
+    ? ctx.humanizedDateTime()
+    : new Date(realFinishMs).toISOString();
+  const ttft = branch.firstTokenAt ? Math.max(0, branch.firstTokenAt - realStartMs) : null;
   const reasoningDuration = cleanReasoning && branch.firstTokenAt
-    ? Math.max(0, branch.firstTokenAt - branch.startedAt)
+    ? Math.max(0, branch.firstTokenAt - realStartMs)
     : null;
 
   let tokenCount = 0;
@@ -304,65 +306,127 @@ async function buildSwipeRecord(job, branch, cleanText, cleanReasoning) {
   };
 }
 
-function ensureMessageSwipesArray(msg) {
-  if (!Array.isArray(msg.swipes)) {
+/**
+ * 确保消息的 `swipes`、`swipe_info`、`variables` 三个数组严格等长对齐！
+ * 原因：酒馆助手 (TavernHelper / MVU) 与 ST-Prompt-Template 会按 `swipes.length` 映射 `variables` 和 `swipe_info`，
+ * 若长度不一致或未标记 `chatMetadata.tainted = true`，向右滑动时会发生槽位错位甚至触发 `PRISTINE_GREETING` 循环覆盖第 0 页！
+ */
+function ensureMessageSwipesArray(msg, baseVarSnapshot = null) {
+  if (!Array.isArray(msg.swipes) || msg.swipes.length === 0) {
     msg.swipes = [String(msg.mes ?? '')];
   }
-  if (typeof msg.swipe_id !== 'number') {
+  if (typeof msg.swipe_id !== 'number' || Number.isNaN(msg.swipe_id)) {
     msg.swipe_id = Math.max(0, msg.swipes.length - 1);
   }
+  msg.swipe_id = Math.max(0, Math.min(msg.swipe_id, msg.swipes.length - 1));
+
   if (!Array.isArray(msg.swipe_info)) {
-    msg.swipe_info = msg.swipes.map(() => ({
+    msg.swipe_info = [];
+  }
+  while (msg.swipe_info.length < msg.swipes.length) {
+    const idx = msg.swipe_info.length;
+    msg.swipe_info.push({
       send_date: msg.send_date,
       gen_started: msg.gen_started,
       gen_finished: msg.gen_finished,
-      extra: cloneSafe(msg.extra) || {},
-    }));
+      extra: idx === msg.swipe_id ? (cloneSafe(msg.extra) || {}) : {},
+    });
+  }
+
+  if (Array.isArray(msg.variables)) {
+    const fallbackVar = baseVarSnapshot ?? msg.variables[0] ?? {};
+    while (msg.variables.length < msg.swipes.length) {
+      msg.variables.push(cloneSafe(fallbackVar) || {});
+    }
   }
 }
 
 /**
- * 将已完成的分支写入聊天（前台实时追加 Swipe 或后台独立写入存档）
+ * 安全地往目标消息追加或填充一条候选 Swipe，绝不篡改当前正在展示的 `swipe_id`（除非当前槽位本身是空占位 `...`）
  */
-async function commitBranchResult(job, branch) {
-  if (branch.committed) return;
-  if (branch.isPrimary && !job.detached) {
-    branch.committed = true;
-    return;
+function appendRecordToMessageObject(targetMsg, record, { baseVarSnapshot = null, allowReplacePlaceholder = false, syncActiveIfPlaceholder = true } = {}) {
+  ensureMessageSwipesArray(targetMsg, baseVarSnapshot);
+
+  const placeholderIdx = allowReplacePlaceholder
+    ? targetMsg.swipes.findIndex((s) => s === '...' || s === '')
+    : -1;
+
+  if (placeholderIdx !== -1) {
+    targetMsg.swipes[placeholderIdx] = record.mes;
+    targetMsg.swipe_info[placeholderIdx] = {
+      send_date: record.send_date,
+      gen_started: record.gen_started,
+      gen_finished: record.gen_finished,
+      extra: cloneSafe(record.extra),
+    };
+    if (Array.isArray(targetMsg.variables) && !targetMsg.variables[placeholderIdx]) {
+      targetMsg.variables[placeholderIdx] = cloneSafe(baseVarSnapshot ?? targetMsg.variables[0] ?? {}) || {};
+    }
+    if (syncActiveIfPlaceholder && (targetMsg.swipe_id === placeholderIdx || targetMsg.mes === '...' || targetMsg.mes === '')) {
+      targetMsg.swipe_id = placeholderIdx;
+      targetMsg.mes = record.mes;
+      targetMsg.send_date = record.send_date;
+      targetMsg.gen_started = record.gen_started;
+      targetMsg.gen_finished = record.gen_finished;
+      targetMsg.extra = cloneSafe(record.extra);
+      return { slotIdx: placeholderIdx, updatedActive: true };
+    }
+    return { slotIdx: placeholderIdx, updatedActive: false };
   }
 
-  const { text, reasoning } = finalizeGeneratedPayload(branch.text, branch.reasoning, job.charName);
-  if (!text && !reasoning) {
-    branch.committed = true;
-    return;
+  targetMsg.swipes.push(record.mes);
+  targetMsg.swipe_info.push({
+    send_date: record.send_date,
+    gen_started: record.gen_started,
+    gen_finished: record.gen_finished,
+    extra: cloneSafe(record.extra),
+  });
+  if (Array.isArray(targetMsg.variables)) {
+    targetMsg.variables.push(cloneSafe(baseVarSnapshot ?? targetMsg.variables[targetMsg.swipe_id] ?? targetMsg.variables[0] ?? {}) || {});
   }
+  return { slotIdx: targetMsg.swipes.length - 1, updatedActive: false };
+}
 
-  const ctx = getCtx();
+/**
+ * 标记聊天为 `tainted = true`：
+ * 极其关键！否则如果用户在第 0 楼（开场白）并发重 Roll 出多条回复，酒馆原生的 `getOverswipeBehavior(0)`
+ * 看到 `!chat_metadata.tainted` 会返回 `PRISTINE_GREETING`，向右滑动到末尾时不会重 Roll，或者在 `syncMesToSwipe` 时跳过保存导致覆盖！
+ */
+function markForegroundChatTainted(ctx) {
+  if (ctx?.chatMetadata && !ctx.chatMetadata.tainted) {
+    ctx.chatMetadata.tainted = true;
+  }
+}
 
-  // 情况 A：目标聊天当前就在前台！
-  if (ctx?.chat && isJobInForegroundChat(job)) {
-    // 若这是并发副分支，且主分支还没跑出首包导致目标 AI 楼层尚未由 StreamingProcessor 创建，稍等主分支落座，避免抢占楼号！
-    if (!branch.isPrimary && !job.detached) {
-      let waitLoops = 0;
-      while (
-        (!ctx.chat[job.targetMesId] || ctx.chat[job.targetMesId].is_user) &&
-        job.branches[0]?.status === 'running' &&
-        isJobInForegroundChat(job) &&
-        waitLoops < 200
-      ) {
-        await new Promise((r) => setTimeout(r, 150));
-        waitLoops++;
-      }
-      // 等待期间如果用户切走了卡，自动走下方的后台落盘分支！
-      if (!isJobInForegroundChat(job)) {
-        // fallthrough to background save
-      } else {
-        branch.committed = true;
-        const record = await buildSwipeRecord(job, branch, text, reasoning);
-        let targetMsg = ctx.chat[job.targetMesId];
+/**
+ * 冲刷前台任务暂存的并发副分支结果：
+ * 为什么主分支还在前台流式吐字时，副分支跑完了不能立刻 `targetMsg.swipes.push`？
+ * 因为原版酒馆 `StreamingProcessor` 在流式结束瞬间会执行 `syncMesToSwipe(messageId)`，直接把主分支文本写进 `message.swipes[message.swipe_id]`！
+ * 如果副分支提前 push 进了 `swipes` 且解锁了翻页按钮，用户一旦在主分支结束前向右滑切到了副分支（`swipe_id` 变成了副分支下标），
+ * 主分支流式以及后续 `MESSAGE_RECEIVED` 脚本就会把主分支的文本强行覆盖到副分支槽位上，把刚生成的副分支彻底抹掉！
+ *
+ * 因此：只要主分支还在前台运行（`!job.detached && !job.primarySettledInTavern`），先跑完的副分支统一进入 `job.pendingRecords` 队列安全暂存；
+ * 一旦主分支 `GENERATION_ENDED` 落定（或用户切卡剥离到了后台），立刻按分支序号一次性写入，彻底根除滑动覆盖 Bug！
+ */
+async function flushPendingForegroundRecords(job) {
+  if (!job.pendingRecords || job.pendingRecords.length === 0) return;
+  if (job.flushingPending) return;
+  if (isJobInForegroundChat(job) && (stScript.isGenerating() || getCtx()?.streamingProcessor)) return;
+  job.flushingPending = true;
 
-        if (!targetMsg || targetMsg.is_user) {
-          const newMsg = {
+  try {
+    const ctx = getCtx();
+    // 按 branchIndex 升序排列，保证 #2、#3 顺序稳定
+    job.pendingRecords.sort((a, b) => a.branchIndex - b.branchIndex);
+
+    // 如果等待期间用户已经切到了别的卡，把暂存队列直接刷进后台快照并落盘
+    if (!ctx?.chat || !isJobInForegroundChat(job)) {
+      const items = job.pendingRecords.splice(0, job.pendingRecords.length);
+      for (const { record } of items) {
+        const chatArr = job.chatSnapshot;
+        let snapMsg = chatArr[job.targetMesId];
+        if (!snapMsg || snapMsg.is_user) {
+          snapMsg = {
             name: job.charName,
             is_user: false,
             is_system: false,
@@ -380,43 +444,28 @@ async function commitBranchResult(job, branch) {
             }],
             extra: cloneSafe(record.extra),
           };
-          ctx.chat.push(newMsg);
-          job.targetMesId = ctx.chat.length - 1;
-          ctx.addOneMessage?.(newMsg);
+          chatArr.push(snapMsg);
+          job.targetMesId = chatArr.length - 1;
         } else {
-          ensureMessageSwipesArray(targetMsg);
-          targetMsg.swipes.push(record.mes);
-          targetMsg.swipe_info.push({
-            send_date: record.send_date,
-            gen_started: record.gen_started,
-            gen_finished: record.gen_finished,
-            extra: cloneSafe(record.extra),
+          appendRecordToMessageObject(snapMsg, record, {
+            baseVarSnapshot: job.baseVarSnapshot,
+            allowReplacePlaceholder: true,
+            syncActiveIfPlaceholder: true,
           });
         }
-
-        const mesEl = document.querySelector(`#chat > .mes[mesid="${job.targetMesId}"]`);
-        const finalMsg = ctx.chat[job.targetMesId];
-        if (mesEl && finalMsg?.swipes) {
-          const counter = mesEl.querySelector('.swipes-counter');
-          if (counter) {
-            counter.hidden = false;
-            counter.removeAttribute('hidden');
-            counter.textContent = `${(finalMsg.swipe_id ?? 0) + 1}\u200b/\u200b${finalMsg.swipes.length}`;
-          }
-        }
-        if (!stScript.isGenerating()) {
-          ctx.swipe?.refresh?.(true, false);
-          await ctx.saveChat?.();
-        }
-        return;
       }
-    } else {
-      // 已剥离的后台任务恰好被用户切回到了前台！
-      branch.committed = true;
-      const record = await buildSwipeRecord(job, branch, text, reasoning);
-      let targetMsg = ctx.chat[job.targetMesId];
+      await saveDetachedJobSnapshot(job);
+      return;
+    }
 
+    // 仍在当前前台聊天：确认主分支已经完全停止（`!stScript.isGenerating()`）
+    const items = job.pendingRecords.splice(0, job.pendingRecords.length);
+    markForegroundChatTainted(ctx);
+
+    for (const { record } of items) {
+      let targetMsg = ctx.chat[job.targetMesId];
       if (!targetMsg || targetMsg.is_user) {
+        // 主分支报错未创建楼层，由副分支兜底创建 AI 楼层
         const newMsg = {
           name: job.charName,
           is_user: false,
@@ -435,48 +484,130 @@ async function commitBranchResult(job, branch) {
           }],
           extra: cloneSafe(record.extra),
         };
+        if (job.baseVarSnapshot) {
+          newMsg.variables = [cloneSafe(job.baseVarSnapshot)];
+        }
         ctx.chat.push(newMsg);
         job.targetMesId = ctx.chat.length - 1;
         ctx.addOneMessage?.(newMsg);
       } else {
-        ensureMessageSwipesArray(targetMsg);
-        const placeholderIdx = targetMsg.swipes.findIndex((s) => s === '...' || s === '');
-        if (placeholderIdx !== -1) {
-          targetMsg.swipes[placeholderIdx] = record.mes;
-          targetMsg.swipe_info[placeholderIdx] = {
-            send_date: record.send_date,
-            gen_started: record.gen_started,
-            gen_finished: record.gen_finished,
-            extra: cloneSafe(record.extra),
-          };
-          if (targetMsg.swipe_id === placeholderIdx || targetMsg.mes === '...' || targetMsg.mes === '') {
-            targetMsg.swipe_id = placeholderIdx;
-            targetMsg.mes = record.mes;
-            targetMsg.send_date = record.send_date;
-            targetMsg.gen_started = record.gen_started;
-            targetMsg.gen_finished = record.gen_finished;
-            targetMsg.extra = cloneSafe(record.extra);
-            ctx.updateMessageBlock?.(job.targetMesId, targetMsg, { rerenderMessage: true });
-          }
-        } else {
-          targetMsg.swipes.push(record.mes);
-          targetMsg.swipe_info.push({
-            send_date: record.send_date,
-            gen_started: record.gen_started,
-            gen_finished: record.gen_finished,
-            extra: cloneSafe(record.extra),
-          });
+        // 若主分支失败留下了 '...' 空槽则原地替换，否则安全 push 到尾部新槽位
+        const { updatedActive } = appendRecordToMessageObject(targetMsg, record, {
+          baseVarSnapshot: job.baseVarSnapshot,
+          allowReplacePlaceholder: !stScript.isGenerating(),
+          syncActiveIfPlaceholder: !stScript.isGenerating(),
+        });
+        if (updatedActive) {
+          ctx.updateMessageBlock?.(job.targetMesId, targetMsg, { rerenderMessage: true });
         }
       }
+    }
+
+    // 同步更新页码与左右箭头（`.swipes_visible` / `.last_swipe`）
+    if (!stScript.isGenerating()) {
+      ctx.swipe?.show?.();
       ctx.swipe?.refresh?.(true, false);
       await ctx.saveChat?.();
+    } else {
+      updateCounterDomOnly(job.targetMesId, ctx.chat[job.targetMesId]);
+    }
+  } finally {
+    job.flushingPending = false;
+  }
+}
+
+function updateCounterDomOnly(mesId, msg) {
+  if (!msg?.swipes) return;
+  const mesEl = document.querySelector(`#chat > .mes[mesid="${mesId}"]`);
+  const counter = mesEl?.querySelector('.swipes-counter');
+  if (counter) {
+    counter.hidden = false;
+    counter.removeAttribute('hidden');
+    counter.textContent = `${(msg.swipe_id ?? 0) + 1}\u200b/\u200b${msg.swipes.length}`;
+  }
+}
+
+/**
+ * 将已完成的分支写入聊天（前台暂存/落座 或 后台独立写入存档）
+ */
+async function commitBranchResult(job, branch) {
+  if (branch.committed) return;
+  if (branch.isPrimary && !job.detached) {
+    branch.committed = true;
+    return;
+  }
+
+  const { text, reasoning } = finalizeGeneratedPayload(branch.text, branch.reasoning, job.charName);
+  if (!text && !reasoning) {
+    branch.committed = true;
+    return;
+  }
+
+  branch.committed = true;
+  const record = await buildSwipeRecord(job, branch, text, reasoning);
+  const ctx = getCtx();
+
+  // 情况 A：目标聊天当前就在前台！
+  if (ctx?.chat && isJobInForegroundChat(job)) {
+    // 核心防覆盖锁：如果主分支还在前台由酒馆 StreamingProcessor 掌控（尚未触发 GENERATION_ENDED），
+    // 先放入 job.pendingRecords 暂存队列，等主分支一落定立即冲刷，100% 避免 StreamingProcessor.syncMesToSwipe 覆盖副分支！
+    if (!job.primarySettledInTavern || stScript.isGenerating() || getCtx()?.streamingProcessor) {
+      job.pendingRecords.push({ branchIndex: branch.index, record });
+      renderDock();
       return;
     }
+
+    // 主分支已结束（或该任务曾剥离后又切回前台）：直接安全写入！
+    markForegroundChatTainted(ctx);
+    let targetMsg = ctx.chat[job.targetMesId];
+
+    if (!targetMsg || targetMsg.is_user) {
+      const newMsg = {
+        name: job.charName,
+        is_user: false,
+        is_system: false,
+        send_date: record.send_date,
+        gen_started: record.gen_started,
+        gen_finished: record.gen_finished,
+        mes: record.mes,
+        swipe_id: 0,
+        swipes: [record.mes],
+        swipe_info: [{
+          send_date: record.send_date,
+          gen_started: record.gen_started,
+          gen_finished: record.gen_finished,
+          extra: cloneSafe(record.extra),
+        }],
+        extra: cloneSafe(record.extra),
+      };
+      if (job.baseVarSnapshot) {
+        newMsg.variables = [cloneSafe(job.baseVarSnapshot)];
+      }
+      ctx.chat.push(newMsg);
+      job.targetMesId = ctx.chat.length - 1;
+      ctx.addOneMessage?.(newMsg);
+    } else {
+      const { updatedActive } = appendRecordToMessageObject(targetMsg, record, {
+        baseVarSnapshot: job.baseVarSnapshot,
+        allowReplacePlaceholder: !stScript.isGenerating(),
+        syncActiveIfPlaceholder: !stScript.isGenerating(),
+      });
+      if (updatedActive) {
+        ctx.updateMessageBlock?.(job.targetMesId, targetMsg, { rerenderMessage: true });
+      }
+    }
+
+    if (!stScript.isGenerating()) {
+      ctx.swipe?.show?.();
+      ctx.swipe?.refresh?.(true, false);
+      await ctx.saveChat?.();
+    } else {
+      updateCounterDomOnly(job.targetMesId, ctx.chat[job.targetMesId]);
+    }
+    return;
   }
 
   // 情况 B：目标聊天在后台！写入快照并独立调用 /api/chats/save 原子落盘
-  branch.committed = true;
-  const record = await buildSwipeRecord(job, branch, text, reasoning);
   const chatArr = job.chatSnapshot;
   let snapMsg = chatArr[job.targetMesId];
 
@@ -499,43 +630,17 @@ async function commitBranchResult(job, branch) {
       }],
       extra: cloneSafe(record.extra),
     };
+    if (job.baseVarSnapshot) {
+      snapMsg.variables = [cloneSafe(job.baseVarSnapshot)];
+    }
     chatArr.push(snapMsg);
     job.targetMesId = chatArr.length - 1;
   } else {
-    ensureMessageSwipesArray(snapMsg);
-    const placeholderIdx = snapMsg.swipes.findIndex((s) => s === '...' || s === '');
-    if (placeholderIdx !== -1) {
-      snapMsg.swipes[placeholderIdx] = record.mes;
-      snapMsg.swipe_info[placeholderIdx] = {
-        send_date: record.send_date,
-        gen_started: record.gen_started,
-        gen_finished: record.gen_finished,
-        extra: cloneSafe(record.extra),
-      };
-      snapMsg.swipe_id = placeholderIdx;
-      snapMsg.mes = record.mes;
-      snapMsg.send_date = record.send_date;
-      snapMsg.gen_started = record.gen_started;
-      snapMsg.gen_finished = record.gen_finished;
-      snapMsg.extra = cloneSafe(record.extra);
-    } else {
-      snapMsg.swipes.push(record.mes);
-      snapMsg.swipe_info.push({
-        send_date: record.send_date,
-        gen_started: record.gen_started,
-        gen_finished: record.gen_finished,
-        extra: cloneSafe(record.extra),
-      });
-      if (branch.isPrimary || snapMsg.swipes.length === 1) {
-        const idx = snapMsg.swipes.length - 1;
-        snapMsg.swipe_id = idx;
-        snapMsg.mes = record.mes;
-        snapMsg.send_date = record.send_date;
-        snapMsg.gen_started = record.gen_started;
-        snapMsg.gen_finished = record.gen_finished;
-        snapMsg.extra = cloneSafe(record.extra);
-      }
-    }
+    appendRecordToMessageObject(snapMsg, record, {
+      baseVarSnapshot: job.baseVarSnapshot,
+      allowReplacePlaceholder: true,
+      syncActiveIfPlaceholder: true,
+    });
   }
 
   await saveDetachedJobSnapshot(job);
@@ -568,7 +673,7 @@ async function saveDetachedJobSnapshot(job) {
           force: true,
         }),
       });
-      const res = await callInnerFetch(window, '/api/chats/group/save', req);
+      const res = await runtime.baseFetch.call(window, '/api/chats/group/save', req);
       if (!res.ok) throw new Error(`Group save HTTP ${res.status}`);
     } else {
       if (!job.avatar || !job.fileName) return;
@@ -584,7 +689,7 @@ async function saveDetachedJobSnapshot(job) {
           force: true,
         }),
       });
-      const res = await callInnerFetch(window, '/api/chats/save', req);
+      const res = await runtime.baseFetch.call(window, '/api/chats/save', req);
       if (!res.ok) throw new Error(`Chat save HTTP ${res.status}`);
       const charObj = ctx?.characters?.find((c) => c.avatar === job.avatar);
       if (charObj) charObj.date_last_chat = Date.now();
@@ -598,7 +703,8 @@ async function saveDetachedJobSnapshot(job) {
 
 /**
  * 运行一条并发副请求：
- * 调用 `runtime.innerFetch`（这样 `241241` 防截断引擎会自动为这条副请求生成独立的工具名并自动解包响应流！）
+ * 调用 `callInnerFetch` 并携带 `PT_BYPASS_OUTER` 标记，使得下层防截断脚本在 `await readRequestBody` 后回调 `outerWrapper` 时
+ * 能凭借 `init[PT_BYPASS_OUTER]` 精确直达 `baseFetch`，多路并发互不干扰！
  */
 async function runSecondaryBranch(job, branch, delayMs = 0) {
   if (delayMs > 0) {
@@ -608,6 +714,8 @@ async function runSecondaryBranch(job, branch, delayMs = 0) {
       return;
     }
   }
+
+  branch.actualFetchStartedAt = Date.now();
 
   const ctx = getCtx();
   const headers = ctx?.getRequestHeaders?.() ?? stScript.getRequestHeaders();
@@ -621,28 +729,26 @@ async function runSecondaryBranch(job, branch, delayMs = 0) {
   }
 
   try {
-    runtime.activeGenerateInFlight++;
-    let response;
-    try {
-      response = await callInnerFetch(window, job.endpointUrl, {
-        method: 'POST',
-        headers,
-        cache: 'no-cache',
-        body: JSON.stringify(bodyClone),
-        signal: branch.abortController.signal,
-      });
-    } finally {
-      runtime.activeGenerateInFlight = Math.max(0, runtime.activeGenerateInFlight - 1);
-    }
+    const subInit = {
+      method: 'POST',
+      headers,
+      cache: 'no-cache',
+      body: JSON.stringify(bodyClone),
+      signal: branch.abortController.signal,
+      [PT_BYPASS_OUTER]: true,
+    };
+
+    const response = await callInnerFetch(window, job.endpointUrl, subInit);
 
     if (!response.ok) {
       const errTxt = await response.text().catch(() => '');
       throw new Error(`HTTP ${response.status} ${errTxt.slice(0, 100)}`);
     }
 
+
     if (job.isStream && response.body) {
       await consumeSseReadable(response.body, (rawData) => {
-        applyStreamEventToBranch(job, branch, rawData);
+        const progressed = applyStreamEventToBranch(job, branch, rawData);
         renderDockThrottled();
       });
     } else {
@@ -676,6 +782,11 @@ function onJobBranchSettled(job) {
     runtime.fgJob = null;
   }
 
+  // 若还有因时序留在暂存区的记录，兜底冲刷
+  if (job.pendingRecords?.length > 0 && (job.detached || job.primarySettledInTavern || !stScript.isGenerating())) {
+    void flushPendingForegroundRecords(job);
+  }
+
   const doneCount = job.branches.filter((b) => b.status === 'done').length;
   const errCount = job.branches.filter((b) => b.status === 'error').length;
 
@@ -688,7 +799,7 @@ function onJobBranchSettled(job) {
       );
     } else if (doneCount === 0 && errCount > 0 && globalThis.toastr) {
       globalThis.toastr.error(
-        `「${job.charName}」后台生成失败：${job.branches.find((b) => b.errorMsg)?.errorMsg || '请求超时/524'}`,
+        `「${job.charName}」后台生成失败：${job.branches.find((b) => b.errorMsg)?.errorMsg || '请求超时/中断'}`,
         '后台生成错误',
       );
     }
@@ -702,42 +813,65 @@ function onJobBranchSettled(job) {
     }, 12000);
   } else {
     if (job.branches.length > 1 && doneCount > 1 && globalThis.toastr) {
-      globalThis.toastr.info(`共完成 ${doneCount} 条候选回复，可左右滑动翻阅`, '并发生成完毕', { timeOut: 2200 });
+      globalThis.toastr.info(`共完成 ${doneCount} 条候选回复，可向右滑动翻阅`, '并发生成完毕', { timeOut: 2200 });
     }
+
     const ctx = getCtx();
     if (ctx && isJobInForegroundChat(job) && !stScript.isGenerating()) {
+      ctx.swipe?.show?.();
       ctx.swipe?.refresh?.(true, false);
       void ctx.saveChat?.();
     }
     setTimeout(() => {
-      runtime.jobs.delete(job.id);
+      if (!job.pendingRecords?.length && !job.flushingPending) runtime.jobs.delete(job.id);
       renderDock();
-    }, 2000);
+    }, 2200);
   }
 }
 
 /**
- * 持久最外层 `window.fetch` 拦截器（使用 getter/setter 守护，防止被 `241241` 预设脚本晚加载覆盖失效！）
+ * 调用下层 `innerFetch` 并在 `init` / `Request` 上打好防重入通行证标记
  */
 function callInnerFetch(thisArg, input, init) {
   const target = runtime.innerFetch || runtime.baseFetch;
+  const urlKey = typeof input === 'string'
+    ? input
+    : (input instanceof URL ? input.href : (input && typeof input.url === 'string' ? input.url : ''));
+
+  let markedInit = init;
+  if (markedInit && typeof markedInit === 'object') {
+    markedInit[PT_BYPASS_OUTER] = true;
+  } else if (input instanceof Request) {
+    input[PT_BYPASS_OUTER] = true;
+  } else {
+    markedInit = { [PT_BYPASS_OUTER]: true };
+  }
+
   runtime.innerSyncDepth++;
-  runtime.innerInFlightCount++;
+  runtime.innerInFlightUrls.set(urlKey, (runtime.innerInFlightUrls.get(urlKey) || 0) + 1);
+
   let result;
   try {
-    result = target.call(thisArg ?? window, input, init);
+    result = target.call(thisArg ?? window, input, markedInit);
   } catch (err) {
     runtime.innerSyncDepth--;
-    runtime.innerInFlightCount--;
+    const c = (runtime.innerInFlightUrls.get(urlKey) || 1) - 1;
+    if (c <= 0) runtime.innerInFlightUrls.delete(urlKey);
+    else runtime.innerInFlightUrls.set(urlKey, c);
     throw err;
   }
   runtime.innerSyncDepth--;
+
+  const dec = () => {
+    const c = (runtime.innerInFlightUrls.get(urlKey) || 1) - 1;
+    if (c <= 0) runtime.innerInFlightUrls.delete(urlKey);
+    else runtime.innerInFlightUrls.set(urlKey, c);
+  };
+
   if (result && typeof result.finally === 'function') {
-    return result.finally(() => {
-      runtime.innerInFlightCount = Math.max(0, runtime.innerInFlightCount - 1);
-    });
+    return result.finally(dec);
   }
-  runtime.innerInFlightCount = Math.max(0, runtime.innerInFlightCount - 1);
+  dec();
   return result;
 }
 
@@ -751,8 +885,14 @@ function installPersistentOuterFetchHook() {
   runtime.innerChain = [nativeFetch];
 
   const outerWrapper = async function ptOuterFetch(input, init) {
-    // 同步重入防护：防止下层脚本（先缓存 window.fetch 再覆写 window.fetch）回调进 outerWrapper 造成无限递归爆栈
-    if (runtime.innerSyncDepth > 0) {
+    // 1. 精确防重入：若该请求已携带 PT_BYPASS_OUTER 通行证（说明是由 callInnerFetch 送入下层防截断脚本后，
+    // 下层脚本改写完 `{ ...init, body: newBody }` 再回调其缓存的 `origFetch`），直接发往底层真实网络 `baseFetch`！
+    // 这样哪怕 3 路并发请求同时处于异步 await 阶段，也绝不会相互串扰或重复分裂！
+    if (
+      runtime.innerSyncDepth > 0 ||
+      Boolean(init && init[PT_BYPASS_OUTER]) ||
+      Boolean(input && typeof input === 'object' && input[PT_BYPASS_OUTER])
+    ) {
       return runtime.baseFetch.call(this ?? window, input, init);
     }
 
@@ -761,18 +901,16 @@ function installPersistentOuterFetchHook() {
       ? input
       : (input instanceof URL ? input.href : (input && typeof input.url === 'string' ? input.url : ''));
 
-    if (!settings.enabled || !isTargetGenerateUrl(urlStr)) {
-      // 异步重入防护：若下层脚本在 await 后才调用其缓存的 origFetch（指向 outerWrapper）
-      if (runtime.innerInFlightCount > 0 && runtime.innerFetch !== runtime.baseFetch) {
+    // 兜底：若下层脚本既丢弃了 init 引用又新造了无标记 Request（极罕见），用按 URL 计数的 inFlight 兜底防死循环
+    if (!isTargetGenerateUrl(urlStr)) {
+      if ((runtime.innerInFlightUrls.get(urlStr) || 0) > 0 && runtime.innerFetch !== runtime.baseFetch) {
         return runtime.baseFetch.call(this ?? window, input, init);
       }
       return callInnerFetch(this ?? window, input, init);
     }
 
-    // 异步重入防护（生成接口）：如果下层防截断脚本在 await 改写请求体后，
-    // 再把请求传回其缓存的 origFetch（也就是 outerWrapper），直接发往 baseFetch
-    if (runtime.activeGenerateInFlight > 0) {
-      return runtime.baseFetch.call(this ?? window, input, init);
+    if (!settings.enabled) {
+      return callInnerFetch(this ?? window, input, init);
     }
 
     // 读取原始请求体（支持 string 或 Request）
@@ -817,12 +955,31 @@ function installPersistentOuterFetchHook() {
     const existingMes = ctx.chat[targetMesId];
     const baseSwipeId = isInPlaceMes ? (existingMes?.swipe_id ?? 0) : 0;
 
+    // 备份上一楼/本楼变量快照，确保并发新 Swipe 的 variables 槽位完整对齐
+    let baseVarSnapshot = null;
+    if (existingMes && Array.isArray(existingMes.variables) && existingMes.variables.length > 0) {
+      baseVarSnapshot = cloneSafe(existingMes.variables[Math.min(baseSwipeId, existingMes.variables.length - 1)] ?? existingMes.variables[0]);
+    } else if (ctx.chat.length > 0) {
+      const prevMes = ctx.chat[ctx.chat.length - 1];
+      if (Array.isArray(prevMes?.variables) && prevMes.variables.length > 0) {
+        const pIdx = Math.min(prevMes.swipe_id ?? 0, prevMes.variables.length - 1);
+        baseVarSnapshot = cloneSafe(prevMes.variables[pIdx] ?? prevMes.variables[0]);
+      }
+    }
+
     const parallelN = (reqType === 'continue' || isGroup)
       ? 1
       : Math.max(1, Math.min(6, Number(settings.parallelCount) || 1));
 
+    // 若开启了多并发，剥除原生请求体里的 `n > 1`，统一走独立连接并发（防止单请求内再叠乘 N 倍候选把网关卡爆！）
+    if (parallelN > 1 && typeof bodyObj.n === 'number' && bodyObj.n > 1) {
+      bodyObj.n = 1;
+      rawBodyStr = JSON.stringify(bodyObj);
+    }
+
     const primaryAbort = new AbortController();
     const isStream = Boolean(bodyObj?.stream);
+    const nowTs = Date.now();
 
     const primaryBranch = {
       index: 0,
@@ -832,7 +989,9 @@ function installPersistentOuterFetchHook() {
       text: '',
       reasoning: '',
       signature: null,
-      startedAt: Date.now(),
+      startedAt: nowTs,
+      actualFetchStartedAt: nowTs,
+      lastProgressAt: nowTs,
       firstTokenAt: null,
       finishedAt: null,
       committed: false,
@@ -843,6 +1002,9 @@ function installPersistentOuterFetchHook() {
       id: makeJobId(),
       genType: reqType,
       detached: false,
+      primarySettledInTavern: false,
+      flushingPending: false,
+      pendingRecords: [],
       isGroup,
       chid: chid !== undefined ? String(chid) : undefined,
       charName,
@@ -851,6 +1013,7 @@ function installPersistentOuterFetchHook() {
       groupId: isGroup ? String(ctx.groupId) : null,
       metadataSnapshot: cloneSafe(ctx.chatMetadata || {}),
       chatSnapshot: cloneSafe(ctx.chat || []),
+      baseVarSnapshot,
       targetMesId,
       baseSwipeId,
       mainApi: ctx.mainApi || 'openai',
@@ -889,6 +1052,8 @@ function installPersistentOuterFetchHook() {
           reasoning: '',
           signature: null,
           startedAt: Date.now(),
+          actualFetchStartedAt: null,
+          lastProgressAt: Date.now(),
           firstTokenAt: null,
           finishedAt: null,
           committed: false,
@@ -901,30 +1066,36 @@ function installPersistentOuterFetchHook() {
 
     renderDock();
 
-    // 主请求交给 innerFetch，拿到标准响应流
+
+    // 主请求交给 innerFetch（带 PT_BYPASS_OUTER 标记），拿到标准响应流
     let realResponse;
-    runtime.activeGenerateInFlight++;
     try {
       realResponse = await callInnerFetch(this ?? window, input, {
         ...(init || {}),
         body: rawBodyStr,
         signal: primaryAbort.signal,
+        [PT_BYPASS_OUTER]: true,
       });
     } catch (err) {
-      primaryBranch.status = primaryAbort.signal.aborted ? 'aborted' : 'error';
-      primaryBranch.errorMsg = err?.message || String(err);
+      {
+        primaryBranch.status = primaryAbort.signal.aborted ? 'aborted' : 'error';
+        primaryBranch.errorMsg = err?.message || String(err);
+      }
+      job.primarySettledInTavern = true;
+      void flushPendingForegroundRecords(job);
       onJobBranchSettled(job);
       throw err;
-    } finally {
-      runtime.activeGenerateInFlight = Math.max(0, runtime.activeGenerateInFlight - 1);
     }
 
     if (!realResponse.ok) {
       primaryBranch.status = 'error';
       primaryBranch.errorMsg = `HTTP ${realResponse.status}`;
+      job.primarySettledInTavern = true;
+      setTimeout(() => void flushPendingForegroundRecords(job), 80);
       onJobBranchSettled(job);
       return realResponse;
     }
+
 
     if (isStream && realResponse.body) {
       const [forTavernRaw, forPlugin] = realResponse.body.tee();
@@ -932,7 +1103,7 @@ function installPersistentOuterFetchHook() {
       void (async () => {
         try {
           await consumeSseReadable(forPlugin, (rawData) => {
-            applyStreamEventToBranch(job, primaryBranch, rawData);
+            const progressed = applyStreamEventToBranch(job, primaryBranch, rawData);
             renderDockThrottled();
           });
           primaryBranch.finishedAt = Date.now();
@@ -946,6 +1117,12 @@ function installPersistentOuterFetchHook() {
             primaryBranch.errorMsg = err?.message || String(err);
           }
         } finally {
+          setTimeout(() => {
+            if (!stScript.isGenerating()) {
+              job.primarySettledInTavern = true;
+              void flushPendingForegroundRecords(job);
+            }
+          }, 220);
           onJobBranchSettled(job);
         }
       })();
@@ -956,14 +1133,14 @@ function installPersistentOuterFetchHook() {
           try {
             while (true) {
               if (job.detached) {
-                try { await reader.cancel(); } catch { /* ignore */ }
+                void reader.cancel().catch(() => {});
                 try { controller.close(); } catch { /* ignore */ }
                 return;
               }
               const { done, value } = await reader.read();
               if (done || job.detached) {
                 if (job.detached) {
-                  try { await reader.cancel(); } catch { /* ignore */ }
+                  void reader.cancel().catch(() => {});
                 }
                 try { controller.close(); } catch { /* ignore */ }
                 return;
@@ -1001,6 +1178,12 @@ function installPersistentOuterFetchHook() {
         primaryBranch.status = primaryAbort.signal.aborted ? 'aborted' : 'error';
         primaryBranch.errorMsg = err?.message || String(err);
       } finally {
+        setTimeout(() => {
+          if (!stScript.isGenerating()) {
+            job.primarySettledInTavern = true;
+            void flushPendingForegroundRecords(job);
+          }
+        }, 220);
         onJobBranchSettled(job);
       }
     })();
@@ -1035,7 +1218,6 @@ function installPersistentOuterFetchHook() {
           }
           return;
         }
-        // 防止同一函数重复压栈
         if (runtime.innerFetch !== newFn) {
           runtime.innerChain.push(newFn);
           runtime.innerFetch = newFn;
@@ -1055,6 +1237,10 @@ function cancelEntireJob(job) {
       b.status = 'aborted';
       try { b.abortController.abort('Cancelled by user'); } catch { /* ignore */ }
     }
+  }
+  job.primarySettledInTavern = true;
+  if (job.pendingRecords?.length > 0) {
+    void flushPendingForegroundRecords(job);
   }
   job.finishedAll = true;
   if (runtime.fgJob === job) runtime.fgJob = null;
@@ -1081,17 +1267,32 @@ async function detachCurrentForegroundGeneration() {
     return false;
   }
 
+  activeJob.detached = true;
+  activeJob.primarySettledInTavern = true;
+  runtime.fgJob = null;
+
   if (ctx?.chat && isJobInForegroundChat(activeJob)) {
     activeJob.chatSnapshot = cloneSafe(ctx.chat);
     activeJob.metadataSnapshot = cloneSafe(ctx.chatMetadata || activeJob.metadataSnapshot);
     if (ctx.chat.length > 0 && !ctx.chat[ctx.chat.length - 1].is_user) {
       activeJob.targetMesId = ctx.chat.length - 1;
     }
+    // 把暂存队列里已经跑完的副分支一并刷入快照
+    if (activeJob.pendingRecords?.length > 0) {
+      const items = activeJob.pendingRecords.splice(0, activeJob.pendingRecords.length);
+      for (const { record } of items) {
+        const snapMsg = activeJob.chatSnapshot[activeJob.targetMesId];
+        if (snapMsg && !snapMsg.is_user) {
+          appendRecordToMessageObject(snapMsg, record, {
+            baseVarSnapshot: activeJob.baseVarSnapshot,
+            allowReplacePlaceholder: false,
+            syncActiveIfPlaceholder: false,
+          });
+        }
+      }
+    }
     await saveDetachedJobSnapshot(activeJob);
   }
-
-  activeJob.detached = true;
-  runtime.fgJob = null;
 
   try {
     if (ctx?.streamingProcessor && typeof ctx.streamingProcessor.onStopStreaming === 'function') {
@@ -1242,6 +1443,7 @@ function renderDock() {
     const running = job.branches.filter((b) => b.status === 'running').length;
     const errors = job.branches.filter((b) => b.status === 'error').length;
     const totalChars = job.branches.reduce((acc, b) => acc + (b.text?.length || 0), 0);
+    const elapsedSec = Math.max(0, Math.round((Date.now() - (job.branches[0]?.startedAt || Date.now())) / 1000));
 
     const card = document.createElement('div');
     const stateCls = running > 0 ? 'is-running' : (done > 0 ? 'is-done' : 'is-error');
@@ -1251,7 +1453,9 @@ function renderDock() {
     const titleText = `${job.charName} · ${modeTag} (${done}/${total})`;
     let subText = '';
     if (running > 0) {
-      subText = totalChars > 0 ? `正在接收 (${totalChars} 字)...` : `已发 ${total} 路请求，等待响应...`;
+      subText = totalChars > 0
+        ? `接收中 (${totalChars} 字 · ${elapsedSec}s)...`
+        : `等待首包 (${elapsedSec}s)...`;
     } else if (done > 0) {
       subText = job.detached ? `已存 ${done} 条回复 · 点击切回` : `已完成 ${done} 条候选回复`;
     } else if (errors > 0) {
@@ -1296,7 +1500,7 @@ function renderDock() {
 }
 
 /**
- * 清理旧版残留在输入框的胶囊按钮，改为在左下角 ☰ 弹出菜单 (`#options .options-content`) 中挂载一行干净菜单项
+ * 在左下角 ☰ 弹出菜单 (`#options .options-content`) 中挂载一行快捷切换项
  */
 function mountOptionsMenuItem() {
   document.getElementById('pt-multi-badge')?.remove();
@@ -1319,7 +1523,7 @@ function mountOptionsMenuItem() {
     `;
     item.addEventListener('click', (e) => {
       e.preventDefault();
-      e.stopPropagation(); // 点击切换数字时不自动关掉菜单，方便连点选到想要的倍数
+      e.stopPropagation();
       const cur = Number(getSettings().parallelCount) || 1;
       const next = cur >= 4 ? 1 : cur + 1;
       saveSettings({ parallelCount: next });
@@ -1428,7 +1632,7 @@ function syncSettingsInputs() {
   }
 }
 
-// 第一时间（模块求值阶段）就挂好 window.fetch 的持久属性守护，确保早于任何延迟加载的预设脚本！
+// 第一时间（模块求值阶段）挂好 window.fetch 持久属性守护
 installPersistentOuterFetchHook();
 
 function init() {
@@ -1444,6 +1648,27 @@ function init() {
 
   const { eventSource, eventTypes } = ctx;
 
+  // 当酒馆前台主分支彻底收尾（完成 syncMesToSwipe + MESSAGE_RECEIVED 脚本结算）时，
+  // 延迟一个微拍将所有已跑完的并发副分支原子追加进 swipes 尾部，彻底杜绝向右滑动覆盖！
+  eventSource.on(eventTypes.GENERATION_ENDED, () => {
+    for (const job of runtime.jobs.values()) {
+      if (!job.detached && !job.primarySettledInTavern) {
+        job.primarySettledInTavern = true;
+        setTimeout(() => {
+          void flushPendingForegroundRecords(job);
+        }, 60);
+      }
+    }
+  });
+
+  eventSource.on(eventTypes.GENERATION_STOPPED, () => {
+    for (const job of runtime.jobs.values()) {
+      if (!job.detached) {
+        cancelEntireJob(job);
+      }
+    }
+  });
+
   eventSource.on(eventTypes.CHAT_CHANGED, () => {
     syncOptionsMenuItem();
     renderDock();
@@ -1455,7 +1680,21 @@ function init() {
     }
   }, true);
 
-  console.info(`[${EXT_ID}] v1.1.1 initialized`);
+  // 收尾轮询确保原生生成和消息脚本释放后再写入候选。
+  setInterval(() => {
+    for (const job of runtime.jobs.values()) {
+      if (job.pendingRecords?.length && !stScript.isGenerating() && !getCtx()?.streamingProcessor) {
+        job.primarySettledInTavern = true;
+        void flushPendingForegroundRecords(job).catch(err => console.error('[parallel-tavern] Candidate save failed', err));
+      }
+    }
+    const hasRunning = [...runtime.jobs.values()].some(
+      (j) => (j.detached || j.branches.length > 1) && j.branches.some((b) => b.status === 'running'),
+    );
+    if (hasRunning) renderDock();
+  }, 1000);
+
+  console.info(`[${EXT_ID}] v1.2.0 initialized`);
 }
 
 if (document.readyState === 'loading') {
