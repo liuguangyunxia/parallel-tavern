@@ -1,4 +1,4 @@
-/** Parallel Tavern v1.2.0 — deferred candidate commits and request-local fetch routing. */
+/** Parallel Tavern v1.2.1 — deferred candidate commits and request-local fetch routing. */
 
 import * as stScript from '/script.js';
 import { getStreamingReply, oai_settings } from '/scripts/openai.js';
@@ -1436,7 +1436,11 @@ function renderDock() {
     document.body.appendChild(dock);
   }
 
-  dock.innerHTML = '';
+  const cards = new Map([...dock.children].map(card => [card.dataset.jobId, card]));
+  const visibleIds = new Set(visibleJobs.map(job => job.id));
+  for (const [id, card] of cards) {
+    if (!visibleIds.has(id)) card.remove();
+  }
   for (const job of visibleJobs) {
     const total = job.branches.length;
     const done = job.branches.filter((b) => b.status === 'done').length;
@@ -1445,9 +1449,15 @@ function renderDock() {
     const totalChars = job.branches.reduce((acc, b) => acc + (b.text?.length || 0), 0);
     const elapsedSec = Math.max(0, Math.round((Date.now() - (job.branches[0]?.startedAt || Date.now())) / 1000));
 
-    const card = document.createElement('div');
+    let card = cards.get(job.id);
+    const isNew = !card;
+    if (isNew) {
+      card = document.createElement('div');
+      card.dataset.jobId = job.id;
+    }
     const stateCls = running > 0 ? 'is-running' : (done > 0 ? 'is-done' : 'is-error');
-    card.className = `pt-task-card ${stateCls}`;
+    const cardClass = `pt-task-card ${stateCls}`;
+    if (card.className !== cardClass) card.className = cardClass;
 
     const modeTag = job.detached ? '后台' : '并发';
     const titleText = `${job.charName} · ${modeTag} (${done}/${total})`;
@@ -1464,38 +1474,50 @@ function renderDock() {
       subText = '已中止';
     }
 
-    card.innerHTML = `
-      <div class="pt-task-main" title="点击切换到该角色聊天">
-        <span class="pt-spinner"></span>
-        <div class="pt-task-info">
-          <div class="pt-task-title"></div>
-          <div class="pt-task-sub"></div>
+    if (isNew) {
+      card.innerHTML = `
+        <div class="pt-task-main" title="点击切换到该角色聊天">
+          <span class="pt-spinner"></span>
+          <div class="pt-task-info">
+            <div class="pt-task-title"></div>
+            <div class="pt-task-sub"></div>
+          </div>
         </div>
-      </div>
-      <div class="pt-task-actions">
-        ${running > 0
-          ? '<span class="pt-btn is-danger pt-act-stop" title="中止该任务">停止</span>'
-          : '<span class="pt-btn pt-act-close" title="关闭提示">×</span>'}
-      </div>
-    `;
+        <div class="pt-task-actions">
+          <span class="pt-btn pt-act-toggle"></span>
+        </div>
+      `;
 
-    card.querySelector('.pt-task-title').textContent = titleText;
-    card.querySelector('.pt-task-sub').textContent = subText;
+      card.querySelector('.pt-task-main')?.addEventListener('click', () => {
+        const current = runtime.jobs.get(job.id);
+        if (current) void jumpToJobChat(current);
+      });
+      card.querySelector('.pt-act-toggle')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const current = runtime.jobs.get(job.id);
+        if (!current) return;
+        if (current.branches.some(branch => branch.status === 'running')) {
+          cancelEntireJob(current);
+        } else {
+          runtime.jobs.delete(current.id);
+          renderDock();
+        }
+      });
+      dock.appendChild(card);
+    }
 
-    card.querySelector('.pt-task-main')?.addEventListener('click', () => {
-      void jumpToJobChat(job);
-    });
-    card.querySelector('.pt-act-stop')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      cancelEntireJob(job);
-    });
-    card.querySelector('.pt-act-close')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      runtime.jobs.delete(job.id);
-      renderDock();
-    });
+    const title = card.querySelector('.pt-task-title');
+    const subtitle = card.querySelector('.pt-task-sub');
+    if (title.textContent !== titleText) title.textContent = titleText;
+    if (subtitle.textContent !== subText) subtitle.textContent = subText;
 
-    dock.appendChild(card);
+    const action = card.querySelector('.pt-act-toggle');
+    const actionClass = running > 0 ? 'pt-btn is-danger pt-act-toggle pt-act-stop' : 'pt-btn pt-act-toggle pt-act-close';
+    const actionText = running > 0 ? '停止' : '×';
+    const actionTitle = running > 0 ? '中止该任务' : '关闭提示';
+    if (action.className !== actionClass) action.className = actionClass;
+    if (action.textContent !== actionText) action.textContent = actionText;
+    if (action.title !== actionTitle) action.title = actionTitle;
   }
 }
 
@@ -1694,7 +1716,7 @@ function init() {
     if (hasRunning) renderDock();
   }, 1000);
 
-  console.info(`[${EXT_ID}] v1.2.0 initialized`);
+  console.info(`[${EXT_ID}] v1.2.1 initialized`);
 }
 
 if (document.readyState === 'loading') {
