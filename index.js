@@ -1,4 +1,4 @@
-/** Parallel Tavern v1.2.1 — deferred candidate commits and request-local fetch routing. */
+/** Parallel Tavern v1.2.2 — deferred candidate commits and request-local fetch routing. */
 
 import * as stScript from '/script.js';
 import { getStreamingReply, oai_settings } from '/scripts/openai.js';
@@ -408,10 +408,16 @@ function markForegroundChatTainted(ctx) {
  * 因此：只要主分支还在前台运行（`!job.detached && !job.primarySettledInTavern`），先跑完的副分支统一进入 `job.pendingRecords` 队列安全暂存；
  * 一旦主分支 `GENERATION_ENDED` 落定（或用户切卡剥离到了后台），立刻按分支序号一次性写入，彻底根除滑动覆盖 Bug！
  */
+function isNativeGenerationBusy() {
+  const processor = getCtx()?.streamingProcessor;
+  // Some clients retain the completed processor object. Its existence alone is not a lock.
+  return stScript.isGenerating() || Boolean(processor && !processor.isFinished && !processor.isStopped);
+}
+
 async function flushPendingForegroundRecords(job) {
   if (!job.pendingRecords || job.pendingRecords.length === 0) return;
   if (job.flushingPending) return;
-  if (isJobInForegroundChat(job) && (stScript.isGenerating() || getCtx()?.streamingProcessor)) return;
+  if (isJobInForegroundChat(job) && (isNativeGenerationBusy())) return;
   job.flushingPending = true;
 
   try {
@@ -549,61 +555,12 @@ async function commitBranchResult(job, branch) {
 
   // 情况 A：目标聊天当前就在前台！
   if (ctx?.chat && isJobInForegroundChat(job)) {
-    // 核心防覆盖锁：如果主分支还在前台由酒馆 StreamingProcessor 掌控（尚未触发 GENERATION_ENDED），
-    // 先放入 job.pendingRecords 暂存队列，等主分支一落定立即冲刷，100% 避免 StreamingProcessor.syncMesToSwipe 覆盖副分支！
-    if (!job.primarySettledInTavern || stScript.isGenerating() || getCtx()?.streamingProcessor) {
-      job.pendingRecords.push({ branchIndex: branch.index, record });
-      renderDock();
-      return;
+    job.pendingRecords.push({ branchIndex: branch.index, record });
+    if (!isNativeGenerationBusy()) {
+      job.primarySettledInTavern = true;
+      await flushPendingForegroundRecords(job);
     }
-
-    // 主分支已结束（或该任务曾剥离后又切回前台）：直接安全写入！
-    markForegroundChatTainted(ctx);
-    let targetMsg = ctx.chat[job.targetMesId];
-
-    if (!targetMsg || targetMsg.is_user) {
-      const newMsg = {
-        name: job.charName,
-        is_user: false,
-        is_system: false,
-        send_date: record.send_date,
-        gen_started: record.gen_started,
-        gen_finished: record.gen_finished,
-        mes: record.mes,
-        swipe_id: 0,
-        swipes: [record.mes],
-        swipe_info: [{
-          send_date: record.send_date,
-          gen_started: record.gen_started,
-          gen_finished: record.gen_finished,
-          extra: cloneSafe(record.extra),
-        }],
-        extra: cloneSafe(record.extra),
-      };
-      if (job.baseVarSnapshot) {
-        newMsg.variables = [cloneSafe(job.baseVarSnapshot)];
-      }
-      ctx.chat.push(newMsg);
-      job.targetMesId = ctx.chat.length - 1;
-      ctx.addOneMessage?.(newMsg);
-    } else {
-      const { updatedActive } = appendRecordToMessageObject(targetMsg, record, {
-        baseVarSnapshot: job.baseVarSnapshot,
-        allowReplacePlaceholder: !stScript.isGenerating(),
-        syncActiveIfPlaceholder: !stScript.isGenerating(),
-      });
-      if (updatedActive) {
-        ctx.updateMessageBlock?.(job.targetMesId, targetMsg, { rerenderMessage: true });
-      }
-    }
-
-    if (!stScript.isGenerating()) {
-      ctx.swipe?.show?.();
-      ctx.swipe?.refresh?.(true, false);
-      await ctx.saveChat?.();
-    } else {
-      updateCounterDomOnly(job.targetMesId, ctx.chat[job.targetMesId]);
-    }
+    renderDock();
     return;
   }
 
@@ -813,7 +770,10 @@ function onJobBranchSettled(job) {
     }, 12000);
   } else {
     if (job.branches.length > 1 && doneCount > 1 && globalThis.toastr) {
-      globalThis.toastr.info(`共完成 ${doneCount} 条候选回复，可向右滑动翻阅`, '并发生成完毕', { timeOut: 2200 });
+      globalThis.toastr.info(`已收到 ${doneCount} 条回复${job.pendingRecords?.length ? "，正在等待安全写入" : "，可左右翻阅"}`, '并发生成完毕', { timeOut: 2200 });
+    }
+    if (errCount > 0 && globalThis.toastr) {
+      globalThis.toastr.warning(`本轮 ${doneCount}/${job.branches.length} 路返回，${errCount} 路失败：${job.branches.find(b => b.errorMsg)?.errorMsg || '连接中断'}`, '并发未全部成功');
     }
 
     const ctx = getCtx();
@@ -1467,7 +1427,7 @@ function renderDock() {
         ? `接收中 (${totalChars} 字 · ${elapsedSec}s)...`
         : `等待首包 (${elapsedSec}s)...`;
     } else if (done > 0) {
-      subText = job.detached ? `已存 ${done} 条回复 · 点击切回` : `已完成 ${done} 条候选回复`;
+      subText = job.pendingRecords?.length ? `已收到 ${done} 条 · ${job.pendingRecords.length} 条待写入` : (job.detached ? `已存 ${done} 条回复 · 点击切回` : `已完成 ${done} 条候选回复`);
     } else if (errors > 0) {
       subText = `失败: ${job.branches.find((b) => b.errorMsg)?.errorMsg || '请求错误'}`;
     } else {
@@ -1705,7 +1665,7 @@ function init() {
   // 收尾轮询确保原生生成和消息脚本释放后再写入候选。
   setInterval(() => {
     for (const job of runtime.jobs.values()) {
-      if (job.pendingRecords?.length && !stScript.isGenerating() && !getCtx()?.streamingProcessor) {
+      if (job.pendingRecords?.length && !isNativeGenerationBusy()) {
         job.primarySettledInTavern = true;
         void flushPendingForegroundRecords(job).catch(err => console.error('[parallel-tavern] Candidate save failed', err));
       }
@@ -1716,7 +1676,7 @@ function init() {
     if (hasRunning) renderDock();
   }, 1000);
 
-  console.info(`[${EXT_ID}] v1.2.1 initialized`);
+  console.info(`[${EXT_ID}] v1.2.2 initialized`);
 }
 
 if (document.readyState === 'loading') {
