@@ -1,4 +1,4 @@
-/** Parallel Tavern v1.2.2 — deferred candidate commits and request-local fetch routing. */
+/** Parallel Tavern v1.2.3 — full fetch wrapper chain dispatch, deferred candidate commits, request-local routing. */
 
 import * as stScript from '/script.js';
 import { getStreamingReply, oai_settings } from '/scripts/openai.js';
@@ -10,6 +10,7 @@ const EXT_ID = 'parallel-tavern';
 const SETTINGS_KEY = 'parallel_tavern';
 const PT_WRAPPER_FLAG = Symbol.for('__PARALLEL_TAVERN_FETCH__');
 const PT_BYPASS_OUTER = Symbol.for('__PARALLEL_TAVERN_BYPASS_OUTER__');
+const PT_CHAIN_CURSOR = Symbol.for('__PARALLEL_TAVERN_CHAIN_CURSOR__');
 
 const GENERATE_ENDPOINTS = [
   '/api/backends/chat-completions/generate',
@@ -34,7 +35,7 @@ const runtime = {
   baseFetch: null,
   innerFetch: null,
   innerChain: [],
-  innerSyncDepth: 0,
+  activeLayerCursor: null,
   innerInFlightUrls: new Map(),
 };
 
@@ -505,6 +506,7 @@ async function flushPendingForegroundRecords(job) {
         });
         if (updatedActive) {
           ctx.updateMessageBlock?.(job.targetMesId, targetMsg, { rerenderMessage: true });
+          try { ctx.eventSource?.emit?.('TH_REQUEST_RENDER_MESSAGE', job.targetMesId); } catch { /* ignore */ }
         }
       }
     }
@@ -705,7 +707,7 @@ async function runSecondaryBranch(job, branch, delayMs = 0) {
 
     if (job.isStream && response.body) {
       await consumeSseReadable(response.body, (rawData) => {
-        const progressed = applyStreamEventToBranch(job, branch, rawData);
+        applyStreamEventToBranch(job, branch, rawData);
         renderDockThrottled();
       });
     } else {
@@ -790,37 +792,81 @@ function onJobBranchSettled(job) {
 }
 
 /**
- * 调用下层 `innerFetch` 并在 `init` / `Request` 上打好防重入通行证标记
+ * 读取/附加链式穿透游标：
+ * innerChain = [baseFetch, layer1, layer2, ..., layerN]
+ * - 每次挂载新拦截器时，顺序压入 innerChain，绝不丢弃旧拦截器；
+ * - 外部调用 window.fetch 或本插件发起并发分支时，统一从链顶 layerN 开始向下逐层穿透；
+ * - 当 layerK 内部调用它保存的 `origFetch`（即 outerWrapper）时：
+ *   1) 若带有 PT_CHAIN_CURSOR（覆盖 `{ ...init }`、原样传递 init、异步 await 后回调等场景），精准进入下一层 layer(K-1)；
+ *   2) 若未带游标但处于同步调用栈（`activeLayerCursor`），同样精准进入下一层 layer(K-1)；
+ *   3) 直到 layer0（`baseFetch`）真正发出网络请求，所有扩展与预设脚本钩子 100% 完整执行，互不跳过。
  */
-function callInnerFetch(thisArg, input, init) {
-  const target = runtime.innerFetch || runtime.baseFetch;
+function readChainCursor(input, init) {
+  if (init && typeof init === 'object' && typeof init[PT_CHAIN_CURSOR] === 'number') {
+    return init[PT_CHAIN_CURSOR];
+  }
+  if (input && typeof input === 'object' && typeof input[PT_CHAIN_CURSOR] === 'number') {
+    return input[PT_CHAIN_CURSOR];
+  }
+  return null;
+}
+
+function attachChainCursor(input, init, cursor) {
+  let nextInit = init;
+  if (nextInit && typeof nextInit === 'object') {
+    nextInit[PT_BYPASS_OUTER] = true;
+    nextInit[PT_CHAIN_CURSOR] = cursor;
+  } else if (input instanceof Request) {
+    input[PT_BYPASS_OUTER] = true;
+    input[PT_CHAIN_CURSOR] = cursor;
+    nextInit = { [PT_BYPASS_OUTER]: true, [PT_CHAIN_CURSOR]: cursor };
+  } else {
+    nextInit = { [PT_BYPASS_OUTER]: true, [PT_CHAIN_CURSOR]: cursor };
+  }
+  return nextInit;
+}
+
+function stripChainMarkers(init) {
+  if (!init || typeof init !== 'object') return init;
+  if (PT_CHAIN_CURSOR in init || PT_BYPASS_OUTER in init) {
+    const clean = { ...init };
+    delete clean[PT_CHAIN_CURSOR];
+    delete clean[PT_BYPASS_OUTER];
+    return clean;
+  }
+  return init;
+}
+
+function dispatchFetchLayer(thisArg, input, init, layerIndex) {
+  const chain = runtime.innerChain;
+  const idx = Math.max(0, Math.min(layerIndex, chain.length - 1));
+  const target = chain[idx] || runtime.baseFetch;
+
+  if (idx <= 0) {
+    return target.call(thisArg ?? window, input, stripChainMarkers(init));
+  }
+
+  const nextCursor = idx - 1;
   const urlKey = typeof input === 'string'
     ? input
     : (input instanceof URL ? input.href : (input && typeof input.url === 'string' ? input.url : ''));
 
-  let markedInit = init;
-  if (markedInit && typeof markedInit === 'object') {
-    markedInit[PT_BYPASS_OUTER] = true;
-  } else if (input instanceof Request) {
-    input[PT_BYPASS_OUTER] = true;
-  } else {
-    markedInit = { [PT_BYPASS_OUTER]: true };
-  }
-
-  runtime.innerSyncDepth++;
+  const markedInit = attachChainCursor(input, init, nextCursor);
+  const prevCursor = runtime.activeLayerCursor;
+  runtime.activeLayerCursor = nextCursor;
   runtime.innerInFlightUrls.set(urlKey, (runtime.innerInFlightUrls.get(urlKey) || 0) + 1);
 
   let result;
   try {
     result = target.call(thisArg ?? window, input, markedInit);
   } catch (err) {
-    runtime.innerSyncDepth--;
+    runtime.activeLayerCursor = prevCursor;
     const c = (runtime.innerInFlightUrls.get(urlKey) || 1) - 1;
     if (c <= 0) runtime.innerInFlightUrls.delete(urlKey);
     else runtime.innerInFlightUrls.set(urlKey, c);
     throw err;
   }
-  runtime.innerSyncDepth--;
+  runtime.activeLayerCursor = prevCursor;
 
   const dec = () => {
     const c = (runtime.innerInFlightUrls.get(urlKey) || 1) - 1;
@@ -835,6 +881,14 @@ function callInnerFetch(thisArg, input, init) {
   return result;
 }
 
+/**
+ * 调用下层完整 fetch 包装链（从链顶开始逐层向下穿透，确保所有扩展与预设脚本钩子全部执行）
+ */
+function callInnerFetch(thisArg, input, init) {
+  const topIdx = Math.max(0, runtime.innerChain.length - 1);
+  return dispatchFetchLayer(thisArg, input, init, topIdx);
+}
+
 function installPersistentOuterFetchHook() {
   if (runtime.fetchHooked) return;
   runtime.fetchHooked = true;
@@ -845,15 +899,21 @@ function installPersistentOuterFetchHook() {
   runtime.innerChain = [nativeFetch];
 
   const outerWrapper = async function ptOuterFetch(input, init) {
-    // 1. 精确防重入：若该请求已携带 PT_BYPASS_OUTER 通行证（说明是由 callInnerFetch 送入下层防截断脚本后，
-    // 下层脚本改写完 `{ ...init, body: newBody }` 再回调其缓存的 `origFetch`），直接发往底层真实网络 `baseFetch`！
-    // 这样哪怕 3 路并发请求同时处于异步 await 阶段，也绝不会相互串扰或重复分裂！
+    // 1. 链式逐层穿透：当任一内层钩子（如 Cocktail / LittleWhiteBox / 预设防截断脚本）
+    // 处理完请求并回调它保存的 `origFetch`（即本 outerWrapper）时，
+    // 按 PT_CHAIN_CURSOR 精确交给下一层钩子继续执行，绝不跳过中间任何预设脚本或扩展！
+    const explicitCursor = readChainCursor(input, init);
+    if (explicitCursor !== null) {
+      return dispatchFetchLayer(this ?? window, input, init, explicitCursor);
+    }
+    if (typeof runtime.activeLayerCursor === 'number') {
+      return dispatchFetchLayer(this ?? window, input, init, runtime.activeLayerCursor);
+    }
     if (
-      runtime.innerSyncDepth > 0 ||
       Boolean(init && init[PT_BYPASS_OUTER]) ||
       Boolean(input && typeof input === 'object' && input[PT_BYPASS_OUTER])
     ) {
-      return runtime.baseFetch.call(this ?? window, input, init);
+      return runtime.baseFetch.call(this ?? window, input, stripChainMarkers(init));
     }
 
     const settings = getSettings();
@@ -863,7 +923,7 @@ function installPersistentOuterFetchHook() {
 
     // 兜底：若下层脚本既丢弃了 init 引用又新造了无标记 Request（极罕见），用按 URL 计数的 inFlight 兜底防死循环
     if (!isTargetGenerateUrl(urlStr)) {
-      if ((runtime.innerInFlightUrls.get(urlStr) || 0) > 0 && runtime.innerFetch !== runtime.baseFetch) {
+      if ((runtime.innerInFlightUrls.get(urlStr) || 0) > 0 && runtime.innerChain.length > 1) {
         return runtime.baseFetch.call(this ?? window, input, init);
       }
       return callInnerFetch(this ?? window, input, init);
@@ -1063,7 +1123,7 @@ function installPersistentOuterFetchHook() {
       void (async () => {
         try {
           await consumeSseReadable(forPlugin, (rawData) => {
-            const progressed = applyStreamEventToBranch(job, primaryBranch, rawData);
+            applyStreamEventToBranch(job, primaryBranch, rawData);
             renderDockThrottled();
           });
           primaryBranch.finishedAt = Date.now();
@@ -1155,10 +1215,12 @@ function installPersistentOuterFetchHook() {
     return realResponse;
   };
 
+
   outerWrapper[PT_WRAPPER_FLAG] = true;
 
-  // 用属性拦截器守护 window.fetch：当其他请求脚本稍后挂载 `window.fetch = hookedFetch` 时，
-  // 自动将其串联至 `runtime.innerFetch`，保证最外层入口稳定
+  // 用属性拦截器守护 window.fetch：当其他扩展或预设脚本稍后挂载 `window.fetch = hookedFetch` 时，
+  // 全部按顺序压入 `runtime.innerChain` 并在调用期逐层向下穿透；
+  // 若有脚本卸载并还原旧引用，仅精准移除对应层而不破坏其他层。
   try {
     Object.defineProperty(window, 'fetch', {
       configurable: true,
@@ -1169,7 +1231,7 @@ function installPersistentOuterFetchHook() {
       set(newFn) {
         if (typeof newFn !== 'function') return;
         if (newFn[PT_WRAPPER_FLAG]) {
-          // 外部脚本卸载并执行 `window.fetch = savedOrigFetch` 还原时，退回上一层拦截器
+          // 某脚本卸载并执行 `window.fetch = savedOrigFetch` 还原时，仅弹出最顶层拦截器
           if (runtime.innerChain.length > 1) {
             runtime.innerChain.pop();
             runtime.innerFetch = runtime.innerChain[runtime.innerChain.length - 1];
@@ -1178,11 +1240,23 @@ function installPersistentOuterFetchHook() {
           }
           return;
         }
-        if (runtime.innerFetch !== newFn) {
+        const existingIdx = runtime.innerChain.indexOf(newFn);
+        if (existingIdx > 0) {
+          runtime.innerChain.splice(existingIdx, 1);
           runtime.innerChain.push(newFn);
           runtime.innerFetch = newFn;
-          console.info(`[${EXT_ID}] 已自动兼容链接下层 fetch 拦截器`);
+          return;
         }
+        if (existingIdx === 0) {
+          if (runtime.innerChain.length > 1) {
+            runtime.innerChain.pop();
+            runtime.innerFetch = runtime.innerChain[runtime.innerChain.length - 1];
+          }
+          return;
+        }
+        runtime.innerChain.push(newFn);
+        runtime.innerFetch = newFn;
+        console.info(`[${EXT_ID}] 已将下层 fetch 拦截器加入链式栈 (当前层级: ${runtime.innerChain.length - 1})`);
       },
     });
   } catch (err) {
@@ -1190,7 +1264,6 @@ function installPersistentOuterFetchHook() {
     window.fetch = outerWrapper;
   }
 }
-
 function cancelEntireJob(job) {
   for (const b of job.branches) {
     if (b.status === 'running') {
@@ -1435,51 +1508,51 @@ function renderDock() {
     }
 
     if (isNew) {
-      card.innerHTML = `
-        <div class="pt-task-main" title="点击切换到该角色聊天">
-          <span class="pt-spinner"></span>
-          <div class="pt-task-info">
-            <div class="pt-task-title"></div>
-            <div class="pt-task-sub"></div>
-          </div>
-        </div>
-        <div class="pt-task-actions">
-          <span class="pt-btn pt-act-toggle"></span>
-        </div>
-      `;
+          card.innerHTML = `
+            <div class="pt-task-main" title="点击切换到该角色聊天">
+              <span class="pt-spinner"></span>
+              <div class="pt-task-info">
+                <div class="pt-task-title"></div>
+                <div class="pt-task-sub"></div>
+              </div>
+            </div>
+            <div class="pt-task-actions">
+              <span class="pt-btn pt-act-toggle"></span>
+            </div>
+          `;
 
-      card.querySelector('.pt-task-main')?.addEventListener('click', () => {
-        const current = runtime.jobs.get(job.id);
-        if (current) void jumpToJobChat(current);
-      });
-      card.querySelector('.pt-act-toggle')?.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const current = runtime.jobs.get(job.id);
-        if (!current) return;
-        if (current.branches.some(branch => branch.status === 'running')) {
-          cancelEntireJob(current);
-        } else {
-          runtime.jobs.delete(current.id);
-          renderDock();
+          card.querySelector('.pt-task-main')?.addEventListener('click', () => {
+            const current = runtime.jobs.get(job.id);
+            if (current) void jumpToJobChat(current);
+          });
+          card.querySelector('.pt-act-toggle')?.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const current = runtime.jobs.get(job.id);
+            if (!current) return;
+            if (current.branches.some(branch => branch.status === 'running')) {
+              cancelEntireJob(current);
+            } else {
+              runtime.jobs.delete(current.id);
+              renderDock();
+            }
+          });
+          dock.appendChild(card);
         }
-      });
-      dock.appendChild(card);
+
+        const title = card.querySelector('.pt-task-title');
+        const subtitle = card.querySelector('.pt-task-sub');
+        if (title.textContent !== titleText) title.textContent = titleText;
+        if (subtitle.textContent !== subText) subtitle.textContent = subText;
+
+        const action = card.querySelector('.pt-act-toggle');
+        const actionClass = running > 0 ? 'pt-btn is-danger pt-act-toggle pt-act-stop' : 'pt-btn pt-act-toggle pt-act-close';
+        const actionText = running > 0 ? '停止' : '×';
+        const actionTitle = running > 0 ? '中止该任务' : '关闭提示';
+        if (action.className !== actionClass) action.className = actionClass;
+        if (action.textContent !== actionText) action.textContent = actionText;
+        if (action.title !== actionTitle) action.title = actionTitle;
+      }
     }
-
-    const title = card.querySelector('.pt-task-title');
-    const subtitle = card.querySelector('.pt-task-sub');
-    if (title.textContent !== titleText) title.textContent = titleText;
-    if (subtitle.textContent !== subText) subtitle.textContent = subText;
-
-    const action = card.querySelector('.pt-act-toggle');
-    const actionClass = running > 0 ? 'pt-btn is-danger pt-act-toggle pt-act-stop' : 'pt-btn pt-act-toggle pt-act-close';
-    const actionText = running > 0 ? '停止' : '×';
-    const actionTitle = running > 0 ? '中止该任务' : '关闭提示';
-    if (action.className !== actionClass) action.className = actionClass;
-    if (action.textContent !== actionText) action.textContent = actionText;
-    if (action.title !== actionTitle) action.title = actionTitle;
-  }
-}
 
 /**
  * 在左下角 ☰ 弹出菜单 (`#options .options-content`) 中挂载一行快捷切换项
@@ -1676,7 +1749,7 @@ function init() {
     if (hasRunning) renderDock();
   }, 1000);
 
-  console.info(`[${EXT_ID}] v1.2.2 initialized`);
+  console.info(`[${EXT_ID}] v1.2.3 initialized`);
 }
 
 if (document.readyState === 'loading') {
